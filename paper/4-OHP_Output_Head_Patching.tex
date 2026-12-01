@@ -1,0 +1,111 @@
+\documentclass[10pt,a4paper]{article}
+\usepackage[margin=2.3cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern,url,amsmath,amssymb,fancyhdr,graphicx}
+\pagestyle{fancy}\fancyhf{}\fancyhead[L]{\small Output Head Patching}\fancyhead[R]{\small F.\ M.\ Perez}\fancyfoot[C]{\thepage}
+\renewcommand{\headrulewidth}{0.3pt}
+\title{\textbf{Output Head Patching: Editing Only the Decision Layer of a Small Language Model Without Gradient Training}}
+\author{Francisco Miguel Perez\\\small\texttt{github.com/FranprzDev/ohp-programming-lab}}
+\date{November 2026}
+\begin{document}
+\maketitle
+\begin{abstract}
+We study Output Head Patching (OHP): a supervised ridge readout is merged into the two output rows (``Yes'' and ``No'') of a small language model, changing 1{,}152 parameters in closed form, with no gradient descent. The patched model is an ordinary model whose Yes/No score now reflects a user-chosen criterion. On quality ranking of short clips, a previous run reached 91\% pairwise accuracy against 20\% for the base model, but it could not be reproduced and it did not transfer to moving video. On a new text task, SaaS taglines, OHP raises cross-validated AUC for good-vs-bad from 0.41--0.50 to 0.80--0.84 (n=114), and to 0.68--0.735 against all others (n=158). On synthetic sales leads it gives no improvement. Labels in the tagline task come from an LLM judge and there is no independent test set, so we present OHP as a cheap, mathematically simple adapter with modest evidence, not as a general method.
+\end{abstract}
+
+\section{Introduction}
+Adapting a model to a personal or business criterion usually means fine-tuning, which needs a training loop, hardware and care about overfitting. Prompting is cheaper but unstable on small models: the base models we use score near or below chance (AUC 0.41--0.50) when asked directly whether a tagline is good.
+
+OHP takes a smaller step. It leaves every transformer block untouched and edits only the final decision rows. The question is how much of a judgment task a few hundred labelled examples can solve by touching so little. The contribution is practical: a closed-form recipe, an exact identity that verifies the edit, and an honest account of where it works and where it does not.
+
+\section{Related work and distinction}
+The term ``weight-space programming'' has recently been used for letting a model or agent read and edit network parameters directly, in particular the weights inside transformer layers such as MLP down-projections (Takehi et al., MIT CSAIL, November 2026 \cite{mit}; Hu et al., arXiv:2611.09382 \cite{hu}). OHP differs in where it edits: the transformer layers are frozen and only the two output rows change, with a closed-form supervised fit instead of an agent searching for edits. For that reason we use a different name. We did not find prior work identical to OHP, which is weaker than claiming to be first; we did not run a systematic survey. Linear probes and ridge readouts on frozen features are standard; the difference here is that the probe is folded back into the model's own vocabulary rows so that the result is a normal, self-contained checkpoint.
+
+\begin{table}[h]\centering\small
+\begin{tabular}{@{}lccc@{}}\hline
+ & Fine-tuning & Inner-block editing & OHP\\\hline
+Parameters changed & millions+ & blocks & 1{,}152\\
+Gradient descent & yes & no & no\\
+Blocks edited & all/most & yes & none\\
+Output head edited & yes & not the focus & yes\\
+Labels needed & yes & varies & yes (60--200)\\\hline
+\end{tabular}
+\caption{OHP compared with fine-tuning and inner-block editing.}
+\end{table}
+
+\section{Method}
+Let $h\in\mathbb{R}^{d}$ be the final hidden state at the last prompt token and $z=\ell_{\text{Yes}}-\ell_{\text{No}}$ the base score, where the prompt asks the model to answer Yes or No. On labelled calibration examples $(h_i,y_i)$ with standardised targets, fit
+\begin{equation}
+w=(H^\top H+\lambda I)^{-1}H^\top y .
+\end{equation}
+Then edit the two output rows:
+\begin{equation}
+W_{\text{Yes}}\leftarrow W_{\text{Yes}}+\tfrac{\alpha}{2}w,\qquad W_{\text{No}}\leftarrow W_{\text{No}}-\tfrac{\alpha}{2}w,
+\end{equation}
+so that the patched score is exactly
+\begin{equation}
+z_{\text{patched}}=z+\alpha\,h^\top w .
+\end{equation}
+With $d=576$ the patch changes $2\times576=1{,}152$ parameters. The model is thus the base score plus a linear probe, which is a regularised Fisher discriminant when $y$ is binary. Equation (3) is a checkable identity: we compared the edited model with the external linear score and the maximum difference was below $2\times10^{-5}$ in fp32. One detail matters: SmolLM2 ties the output head to its input embeddings, so the head must be untied first. Otherwise the edit also changes how tokens are read and the identity fails.
+
+\section{Experiments}
+All runs use CPU only, no paid services, and models with 135M--360M parameters (SmolVLM2-256M for images, SmolLM2-135M/360M for text).
+
+\subsection{Clip quality on KoNViD-1k (earlier run)}
+On 60 test clips and 601 pairs with a human-score gap of at least 1.0, pairwise accuracy was 20.1\% for the base model, 75.2\% for a luminance rule and 91.0\% for the patch. Caveats: two test evaluations took place during development and the second design followed inspection of the first, pairs share clips, and the original split and patch vector were not recovered. The public repository reimplements the method but does \emph{not} reproduce this number. On frames from moving video the effect was within noise and matched by a simple colour control ($p=0.162$), so we make no claim about video editing.
+
+\subsection{Synthetic sales leads (negative)}
+Data: a synthetic lead-scoring set (label: converted within 90 days; 1000 train, 750 validation, 750 test; columns that leak the label removed). The test set was used once. Results are in Table 2. OHP stays at the base level with 60--200 labels and reaches 0.574 with 1000, below plain logistic regression on the raw columns (0.605). The data has a low ceiling, around 0.6, which limits what any method can show.
+
+\begin{table}[h]\centering\small
+\begin{tabular}{@{}lcccc@{}}\hline
+Test AUC & N=60 & N=100 & N=200 & N=1000\\\hline
+Base SmolLM2-135M & \multicolumn{4}{c}{0.549}\\
+OHP & 0.550 & 0.549 & 0.550 & 0.574\\
+Logistic regression & -- & 0.51 & -- & 0.605\\\hline
+\end{tabular}
+\caption{Synthetic leads. OHP: mean of 10 draws (range 0.53--0.57).}
+\end{table}
+
+\subsection{SaaS taglines}
+Data: 158 SaaS taglines rated 1--5 by an LLM judge (CC-BY-4.0). Good is 4--5 (50), bad is 1--2 (64); the 3s are dropped for the main contrast, giving $n=114$. Evaluation is 5-fold cross-validation repeated 4 times; the layer and regularisation are chosen only inside each training fold. The set is too small for a separate held-out test.
+
+\begin{table}[h]\centering\small
+\begin{tabular}{@{}llccc@{}}\hline
+Contrast & Model & Base AUC & OHP AUC & Fold SD\\\hline
+Good vs bad ($n=114$) & SmolLM2-135M & 0.41 & 0.80 & 0.09\\
+ & SmolLM2-360M & 0.50 & 0.84 & 0.09\\
+Good vs rest ($n=158$) & SmolLM2-135M & 0.43 & 0.68 & 0.09\\
+ & SmolLM2-360M & 0.47 & 0.735 & 0.07\\\hline
+\end{tabular}
+\caption{Tagline results, cross-validated AUC with the final-layer OHP patch.}
+\end{table}
+
+\begin{figure}[h]\centering
+\includegraphics[width=0.62\linewidth]{fig_taglines.pdf}
+\caption{Base model versus OHP on taglines. The dashed line is chance (0.5).}
+\end{figure}
+
+Two observations. First, the base AUC below 0.5 for the 135M model means that prompting alone ranks taglines the wrong way round; the patch fixes the sign and adds signal. Second, OHP on the final layer is close to a linear probe on a freely chosen middle layer (0.86 for 360M), so most of the signal is available at the output, and patching it costs little. That middle-layer probe is not OHP and is shown only for scale.
+
+\section{Limitations}
+\begin{itemize}\itemsep0pt
+\item \textbf{Labels.} The tagline labels come from one LLM judge, so the patch partly learns that judge's taste, not human or the author's preference.
+\item \textbf{No independent test.} Results are cross-validated on 114--158 items; fold SD is 0.07--0.09 and AUC varies roughly between 0.7 and 0.9 across folds. No confidence interval beyond fold spread was computed.
+\item \textbf{Contrast matters.} Separating good from bad is easy; good against everything else falls below 0.8.
+\item \textbf{Mixed evidence.} The leads task shows no gain and the video-frame effect is within noise. The 91\% clip result is historical and not reproduced.
+\item \textbf{Scope.} Classification only: the patch ranks, it does not generate. Only English text, models up to 360M, and no classical text baseline (e.g.\ TF-IDF) were tested.
+\end{itemize}
+
+\section{Conclusion}
+OHP is a 1{,}152-parameter, closed-form edit whose effect can be verified by an exact identity. It gave a clear gain where the base model had no usable signal and the target was easy to separate (taglines), and none where the data had little signal to give (synthetic leads). The evidence is small-scale; confirming it needs human labels, an independent test set and a classical baseline. Code, tests and result logs are in the public repository.
+
+\begin{thebibliography}{9}\footnotesize\raggedright
+\bibitem{konvid} KoNViD-1k video quality database, MMSP Konstanz. \url{https://database.mmsp-kn.de/konvid-1k-database.html}
+\bibitem{smolvlm} Hugging Face, SmolVLM2-256M-Video-Instruct. \url{https://huggingface.co/HuggingFaceTB/SmolVLM2-256M-Video-Instruct}
+\bibitem{tag} Hanno-Labs, saas-taglines-rated (CC-BY-4.0). \url{https://huggingface.co/datasets/Hanno-Labs/saas-taglines-rated}
+\bibitem{lf} shaypal5, leadforge-lead-scoring-v1 (synthetic). \url{https://huggingface.co/datasets/shaypal5/leadforge-lead-scoring-v1}
+\bibitem{mit} R.\ Takehi, J.\ Teoh, A.\ Zhang, O.\ Khattab, Sparks of Weight-Space Programming: LLMs can natively read \& write neural network weights, MIT CSAIL, 2 Nov 2026. \url{https://rikiyat.github.io/blog/weight-space-programming/}
+\bibitem{hu} J.\ Hu et al., Exploring Weight-Space Programming: Capabilities, Generalization, and Limitations, arXiv:2611.09382, 2026.
+\end{thebibliography}
+\end{document}
